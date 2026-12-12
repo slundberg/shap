@@ -1370,13 +1370,26 @@ class TreeEnsemble:
         ):
             self.input_dtype = np.float32
 
-            # TODO: deal with estimators for each class
-            if model.estimators_.shape[1] > 1:
-                emsg = "GradientBoostingClassifier is only supported for binary classification right now!"
-                raise InvalidModelError(emsg)
-
+            n_classes = model.estimators_.shape[1]
+            if n_classes > 1:
+                # Multiclass models fit one tree per class at each boosting stage. Each class has its
+                # own raw score (decision_function), and predict_proba is the softmax of those scores.
+                if self.model_output not in ("raw", None):
+                    emsg = 'Multiclass GradientBoostingClassifier models are only supported with model_output="raw".'
+                    raise NotImplementedError(emsg)
+                if not safe_isinstance(model.init_, "sklearn.dummy.DummyClassifier"):
+                    emsg = f"Unsupported init model type: {type(model.init_)}"
+                    raise InvalidModelError(emsg)
+                # Boosting starts from the symmetric multinomial logit of the class priors,
+                # log(p_k) - mean(log(p)), as in scikit-learn's HalfMultinomialLoss.
+                eps = np.finfo(np.float64).eps
+                log_prior = np.log(np.clip(model.init_.class_prior_, eps, 1 - eps))
+                self.base_offset = log_prior - log_prior.mean()
+                # estimators_ has shape (n_stages, n_classes), so raveling it lists the trees stage by
+                # stage, and tree i belongs to class i % n_classes.
+                self.num_stacked_models = n_classes
             # currently we only support the logs odds estimator
-            if safe_isinstance(
+            elif safe_isinstance(
                 model.init_,
                 [
                     "sklearn.ensemble.LogOddsEstimator",
@@ -1401,7 +1414,7 @@ class TreeEnsemble:
                     data=data,
                     data_missing=data_missing,
                 )
-                for e in model.estimators_[:, 0]
+                for e in model.estimators_.ravel()
             ]
             self.objective = objective_name_map.get(model.criterion, None)
         elif "pyspark.ml" in str(type(model)):
