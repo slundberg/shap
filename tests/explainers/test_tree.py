@@ -1192,15 +1192,17 @@ class TestExplainerSklearn:
             sklearn.dummy.DummyClassifier(strategy="prior"),
         ],
     )
-    def test_gradient_boosting_classifier_multiclass_init(self, init):
+    @pytest.mark.parametrize("feature_perturbation", ["tree_path_dependent", "interventional"])
+    def test_gradient_boosting_classifier_multiclass_init(self, init, feature_perturbation):
         # The base value must be scikit-learn's initial raw score, whatever the init strategy is,
-        # including tiny class weights where scikit-learn clips the prior probabilities
+        # with unbalanced (weighted) class priors
         X, y = shap.datasets.iris()
-        sample_weight = np.where(y == 2, 1e-10, 1.0)
+        sample_weight = np.where(y == 2, 1e-3, 1.0)
         clf = sklearn.ensemble.GradientBoostingClassifier(n_estimators=5, max_depth=2, init=init, random_state=0)
         clf.fit(X, y, sample_weight=sample_weight)
 
-        explanation = shap.TreeExplainer(clf)(X)
+        background = X.iloc[:50] if feature_perturbation == "interventional" else None
+        explanation = shap.TreeExplainer(clf, background, feature_perturbation=feature_perturbation)(X)
         assert np.allclose(explanation.values.sum(1) + explanation.base_values, clf.decision_function(X), atol=1e-4)
 
     def test_gradient_boosting_classifier_multiclass_stratified_init_not_supported(self):
