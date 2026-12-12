@@ -3002,6 +3002,36 @@ def test_nullable_pandas_dtype():
     assert not np.any(np.isnan(sv[~np.isnan(X_test.to_numpy(dtype=float, na_value=np.nan)).any(axis=1)]))
 
 
+@pytest.mark.parametrize("container", [np.asarray, pd.DataFrame, scipy.sparse.csr_matrix])
+def test_tree_ensemble_process_data(container):
+    """TreeEnsemble.process_data returns the array that the tree algorithms read."""
+    X = np.array([[0.1, 2.0], [0.7, np.nan], [0.3, 4.0]])
+    model = DecisionTreeRegressor(random_state=0).fit(X[[0, 2]], [0.0, 1.0])
+    ensemble = shap.TreeExplainer(model).model
+
+    data = ensemble.process_data(container(X))
+    # scikit-learn models read their input as float32, and a missing value stays NaN
+    assert data.dtype == np.float32
+    np.testing.assert_array_equal(data, X.astype(np.float32))
+
+    # data that is already processed is returned as it is
+    assert ensemble.process_data(data) is data
+    # predict processes its input with the same method
+    np.testing.assert_array_equal(ensemble.predict(container(X[[0, 2]])), model.predict(X[[0, 2]]))
+
+
+def test_tree_explainer_processes_background_data():
+    """The background data is processed in the same way as the data to explain."""
+    X = np.array([[0.1, 2.0], [0.7, 3.0], [0.3, 4.0]])
+    model = DecisionTreeRegressor(random_state=0).fit(X, [0.0, 1.0, 2.0])
+    explainer = shap.TreeExplainer(model, X)
+
+    # scikit-learn models read their input as float32
+    data = explainer.model.process_data(X)
+    assert data.dtype == np.float32
+    np.testing.assert_array_equal(explainer.data, data, strict=True)
+
+
 @pytest.mark.parametrize("n_outputs", [1, 3])
 @pytest.mark.parametrize("interactions", [False, True])
 def test_quadrature_matches_original(n_outputs, interactions):
@@ -3271,6 +3301,43 @@ def test_tree_explainer_with_sparse_input():
 
         actual_output = raw_predictions[:, class_idx]
         np.testing.assert_allclose(reconstructed_output, actual_output, atol=1e-5)
+
+
+def test_tree_explainer_with_sparse_input_xgboost():
+    """XGBoost reads an entry that a sparse matrix does not store as missing, and a stored 0 as 0."""
+    xgboost = pytest.importorskip("xgboost")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(200, 4)).round(1)
+    X[rng.random(X.shape) < 0.4] = 0.0
+    y = X[:, 0] + np.where(X[:, 1] == 0, 3.0, -1.0)
+    x_sparse = scipy.sparse.csr_matrix(X)
+    model = xgboost.XGBRegressor(n_estimators=10, max_depth=3).fit(x_sparse, y)
+
+    # The same matrix, except that the first 100 rows also store their zeros
+    x_stored_zeros = x_sparse.copy()
+    x_stored_zeros[:100] = X[:100]
+    assert not np.allclose(model.predict(x_stored_zeros), model.predict(x_sparse))
+
+    # A COO matrix that stores every entry twice, as two halves. XGBoost sums them.
+    coo = x_sparse.tocoo()
+    x_duplicates = scipy.sparse.coo_matrix(
+        (coo.data.repeat(2) / 2, (coo.row.repeat(2), coo.col.repeat(2))), shape=X.shape
+    )
+
+    # With background data, shap runs its own algorithm on the sparse input
+    explainer = shap.TreeExplainer(model, X[:50])
+    for x in [x_sparse, x_stored_zeros, x_duplicates]:
+        explanation = explainer(x)
+        np.testing.assert_allclose(
+            explanation.values.sum(axis=1) + explanation.base_values, model.predict(x), atol=1e-4
+        )
+
+    # One row whose feature 0 is stored twice, as 1.0 and 1.0. XGBoost reads it as 2.0.
+    x_row_with_duplicate_cells = scipy.sparse.coo_matrix(([1.0, 1.0], ([0, 0], [0, 0])), shape=(1, 4))
+    explanation = explainer(x_row_with_duplicate_cells)
+    np.testing.assert_allclose(
+        explanation.values.sum(axis=1) + explanation.base_values, model.predict(x_row_with_duplicate_cells), atol=1e-4
+    )
 
 
 def test_treelite_regressor():

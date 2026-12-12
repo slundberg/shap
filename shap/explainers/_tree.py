@@ -360,12 +360,10 @@ class TreeExplainer(Explainer):
 
             _check_xgboost_version(xgboost.__version__)
 
-        # compute the expected value if we have a parsed tree for the cext
-        if self.model.model_output == "log_loss":
-            self.expected_value = self.__dynamic_expected_value
-        elif data is not None:
+        # process the background data in the same way as the data to explain
+        if self.data is not None:
             try:
-                self.expected_value = self.model.predict(self.data).mean(0)  # type: ignore[union-attr]
+                self.data = self.model.process_data(self.data)
             except ValueError:
                 raise ExplainerError(
                     "TreeExplainer could not evaluate the model on the background data, which usually means that it"
@@ -373,6 +371,13 @@ class TreeExplainer(Explainer):
                     " its category codes. Otherwise use"
                     ' shap.TreeExplainer(model, feature_perturbation="tree_path_dependent") with no background data.'
                 )
+            self.data_missing = np.isnan(self.data, dtype=bool)
+
+        # compute the expected value if we have a parsed tree for the cext
+        if self.model.model_output == "log_loss":
+            self.expected_value = self.__dynamic_expected_value
+        elif data is not None:
+            self.expected_value = self.model.predict(self.data).mean(0)  # type: ignore[union-attr]
             if hasattr(self.expected_value, "__len__") and len(self.expected_value) == 1:
                 self.expected_value = self.expected_value[0]
         elif hasattr(self.model, "node_sample_weight"):
@@ -497,7 +502,7 @@ class TreeExplainer(Explainer):
 
     def _validate_inputs(
         self,
-        X: npt.NDArray[Any] | pd.Series | pd.DataFrame | scipy.sparse.sparray | scipy.sparse.spmatrix,
+        X: npt.NDArray[Any],
         y: npt.NDArray[Any] | pd.Series | None,
         tree_limit: int | None,
         check_additivity: bool,
@@ -515,19 +520,11 @@ class TreeExplainer(Explainer):
 
         if tree_limit < 0 or tree_limit > self.model.values.shape[0]:
             tree_limit = self.model.values.shape[0]
-        # convert dataframes (use to_numpy to handle pandas nullable dtypes like Int64/Float64)
-        if isinstance(X, (pd.Series, pd.DataFrame)):
-            X = X.to_numpy(dtype=self.model.input_dtype, na_value=np.nan)
-
-        if scipy.sparse.issparse(X) and hasattr(X, "toarray"):
-            X = X.toarray()
 
         flat_output = False
         if len(X.shape) == 1:
             flat_output = True
             X = X.reshape(1, X.shape[0])
-        if X.dtype != self.model.input_dtype:
-            X = X.astype(self.model.input_dtype)
         X_missing = np.isnan(X, dtype=bool)
         if y is not None:
             y = np.asarray(y)
@@ -752,6 +749,7 @@ class TreeExplainer(Explainer):
                 return phi
 
         _categorical_or_custom_missing_value_unsupported(self.model, X)
+        X = self.model.process_data(X)
         X, y, X_missing, flat_output, tree_limit, check_additivity = self._validate_inputs(
             X, y, tree_limit, check_additivity
         )
@@ -935,6 +933,7 @@ class TreeExplainer(Explainer):
                 return phi[:, :-1, :-1]
 
         _categorical_or_custom_missing_value_unsupported(self.model, X)
+        X = self.model.process_data(X)
         X, y, X_missing, flat_output, tree_limit, _ = self._validate_inputs(X, y, tree_limit, False)
         # run the core algorithm using the C extension
         assert_import("cext")
@@ -1800,9 +1799,48 @@ class TreeEnsemble:
 
         return transform
 
+    def process_data(
+        self,
+        X: npt.NDArray[Any] | pd.Series | pd.DataFrame | scipy.sparse.sparray | scipy.sparse.spmatrix,
+    ) -> npt.NDArray[Any]:
+        """Convert a dataset to the array that the tree algorithms read.
+
+        The background data, the data to explain and the input of :meth:`predict` all go through
+        this method, so that they are processed in the same way.
+
+        Parameters
+        ----------
+        X : numpy.ndarray, pandas.Series, pandas.DataFrame or scipy.sparse matrix
+            The dataset to process.
+
+        Returns
+        -------
+        numpy.ndarray
+            An array with the input dtype of the model, in which a missing value is NaN. It is
+            the array that was passed when no conversion is needed, so it must not be modified.
+
+        """
+        # convert dataframes (use to_numpy to handle pandas nullable dtypes like Int64/Float64)
+        if isinstance(X, (pd.Series, pd.DataFrame)):
+            X = X.to_numpy(dtype=self.input_dtype, na_value=np.nan)
+
+        if scipy.sparse.issparse(X) and hasattr(X, "toarray"):
+            if self.model_type == "xgboost":
+                # XGBoost reads an entry that a sparse matrix does not store as missing, not as 0.
+                # It converts COO input to CSR, which sums the entries stored more than once.
+                stored = scipy.sparse.coo_array(X.tocsr() if X.format == "coo" else X)  # type: ignore[union-attr]
+                X = np.full(stored.shape, np.nan, dtype=self.input_dtype)
+                X[stored.coords] = stored.data
+            else:
+                X = X.toarray()
+
+        if X.dtype != self.input_dtype:
+            X = X.astype(self.input_dtype)
+        return X
+
     def predict(
         self,
-        X: npt.NDArray[Any] | pd.Series | pd.DataFrame,
+        X: npt.NDArray[Any] | pd.Series | pd.DataFrame | scipy.sparse.sparray | scipy.sparse.spmatrix,
         y: npt.NDArray[Any] | None = None,
         output: str | None = None,
         tree_limit: int | None = None,
@@ -1833,15 +1871,11 @@ class TreeEnsemble:
         if tree_limit is None:
             tree_limit = -1 if self.tree_limit is None else self.tree_limit
 
-        # convert dataframes (use to_numpy to handle pandas nullable dtypes like Int64/Float64)
-        if isinstance(X, (pd.Series, pd.DataFrame)):
-            X = X.to_numpy(dtype=self.input_dtype, na_value=np.nan)
+        X = self.process_data(X)
         flat_output = False
         if len(X.shape) == 1:
             flat_output = True
             X = X.reshape(1, X.shape[0])
-        if X.dtype.type != self.input_dtype:
-            X = X.astype(self.input_dtype)
         X_missing = np.isnan(X, dtype=bool)
         if y is not None:
             y = np.asarray(y)
