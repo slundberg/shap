@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 import scipy.sparse
 import sklearn
+import sklearn.dummy
 import sklearn.pipeline
 from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor, RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
@@ -1181,6 +1182,33 @@ class TestExplainerSklearn:
             assert np.allclose(
                 interaction_values.sum(axis=(1, 2)) + explainer.expected_value, predicted[:10], atol=1e-4
             )
+
+    @pytest.mark.parametrize(
+        "init",
+        [
+            None,
+            "zero",
+            sklearn.dummy.DummyClassifier(strategy="uniform"),
+            sklearn.dummy.DummyClassifier(strategy="prior"),
+        ],
+    )
+    def test_gradient_boosting_classifier_multiclass_init(self, init):
+        # The base value must be scikit-learn's initial raw score, whatever the init strategy is,
+        # including tiny class weights where scikit-learn clips the prior probabilities
+        X, y = shap.datasets.iris()
+        sample_weight = np.where(y == 2, 1e-10, 1.0)
+        clf = sklearn.ensemble.GradientBoostingClassifier(n_estimators=5, max_depth=2, init=init, random_state=0)
+        clf.fit(X, y, sample_weight=sample_weight)
+
+        explanation = shap.TreeExplainer(clf)(X)
+        assert np.allclose(explanation.values.sum(1) + explanation.base_values, clf.decision_function(X), atol=1e-4)
+
+    def test_gradient_boosting_classifier_multiclass_stratified_init_not_supported(self):
+        X, y = shap.datasets.iris()
+        init = sklearn.dummy.DummyClassifier(strategy="stratified")
+        clf = sklearn.ensemble.GradientBoostingClassifier(n_estimators=5, init=init, random_state=0).fit(X, y)
+        with pytest.raises(InvalidModelError):
+            shap.TreeExplainer(clf)
 
     def test_gradient_boosting_classifier_multiclass_probability_not_supported(self):
         X, y = shap.datasets.iris()

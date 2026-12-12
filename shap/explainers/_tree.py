@@ -1377,14 +1377,21 @@ class TreeEnsemble:
                 if self.model_output not in ("raw", None):
                     emsg = 'Multiclass GradientBoostingClassifier models are only supported with model_output="raw".'
                     raise NotImplementedError(emsg)
-                if not safe_isinstance(model.init_, "sklearn.dummy.DummyClassifier"):
-                    emsg = f"Unsupported init model type: {type(model.init_)}"
+                # The initial raw scores must be the same for every input. That holds for init="zero" and
+                # for a DummyClassifier whose predict_proba is constant ("stratified" samples randomly).
+                if not (
+                    (isinstance(model.init_, str) and model.init_ == "zero")
+                    or (
+                        safe_isinstance(model.init_, "sklearn.dummy.DummyClassifier")
+                        and model.init_.strategy != "stratified"
+                    )
+                ):
+                    emsg = f"Unsupported init model for multiclass GradientBoostingClassifier: {model.init_!r}"
                     raise InvalidModelError(emsg)
-                # Boosting starts from the symmetric multinomial logit of the class priors,
-                # log(p_k) - mean(log(p)), as in scikit-learn's HalfMultinomialLoss.
-                eps = np.finfo(np.float64).eps
-                log_prior = np.log(np.clip(model.init_.class_prior_, eps, 1 - eps))
-                self.base_offset = log_prior - log_prior.mean()
+                # Let scikit-learn compute where boosting starts, so the offset matches its decision_function
+                # for every init strategy and scikit-learn version (the probability clipping has changed).
+                x0 = np.zeros((1, model.n_features_in_), dtype=np.float32)
+                self.base_offset = model._raw_predict_init(x0)[0]
                 # estimators_ has shape (n_stages, n_classes), so raveling it lists the trees stage by
                 # stage, and tree i belongs to class i % n_classes.
                 self.num_stacked_models = n_classes
