@@ -1205,6 +1205,17 @@ class TestExplainerSklearn:
         explanation = shap.TreeExplainer(clf, background, feature_perturbation=feature_perturbation)(X)
         assert np.allclose(explanation.values.sum(1) + explanation.base_values, clf.decision_function(X), atol=1e-4)
 
+    def test_gradient_boosting_classifier_multiclass_tiny_class_weight(self):
+        # A class weight this small makes scikit-learn clip the prior probabilities when it computes the
+        # initial raw scores (the clipping bound differs between scikit-learn versions)
+        X, y = shap.datasets.iris()
+        sample_weight = np.where(y == 2, 1e-10, 1.0)
+        clf = sklearn.ensemble.GradientBoostingClassifier(n_estimators=5, max_depth=2, random_state=0)
+        clf.fit(X, y, sample_weight=sample_weight)
+
+        explanation = shap.TreeExplainer(clf)(X)
+        assert np.allclose(explanation.values.sum(1) + explanation.base_values, clf.decision_function(X), atol=1e-4)
+
     def test_gradient_boosting_classifier_multiclass_stratified_init_not_supported(self):
         X, y = shap.datasets.iris()
         init = sklearn.dummy.DummyClassifier(strategy="stratified")
