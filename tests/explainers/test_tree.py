@@ -3014,9 +3014,8 @@ def test_tree_ensemble_process_data(container):
     assert data.dtype == np.float32
     np.testing.assert_array_equal(data, X.astype(np.float32))
 
-    # data that is already processed is returned as it is, and a single row becomes a 2D array
+    # data that is already processed is returned as it is
     assert ensemble.process_data(data) is data
-    assert ensemble.process_data(X[0]).shape == (1, 2)
     # predict processes its input with the same method
     np.testing.assert_array_equal(ensemble.predict(container(X[[0, 2]])), model.predict(X[[0, 2]]))
 

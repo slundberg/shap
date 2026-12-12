@@ -506,15 +506,30 @@ class TreeExplainer(Explainer):
         y: npt.NDArray[Any] | pd.Series | None,
         tree_limit: int | None,
         check_additivity: bool,
-    ) -> tuple[npt.NDArray[Any] | pd.Series | None, int, bool]:
+    ) -> tuple[
+        npt.NDArray[Any],
+        npt.NDArray[Any] | pd.Series | None,
+        npt.NDArray[np.bool_],
+        bool,
+        int,
+        bool,
+    ]:
         # see if we have a default tree_limit in place.
         if tree_limit is None:
             tree_limit = -1 if self.model.tree_limit is None else self.model.tree_limit
 
         if tree_limit < 0 or tree_limit > self.model.values.shape[0]:
             tree_limit = self.model.values.shape[0]
+
+        flat_output = False
+        if len(X.shape) == 1:
+            flat_output = True
+            X = X.reshape(1, X.shape[0])
+        X_missing = np.isnan(X, dtype=bool)
         if y is not None:
             y = np.asarray(y)
+        assert isinstance(X, np.ndarray), "Unknown instance type: " + str(type(X))
+        assert len(X.shape) == 2, "Passed input data matrix X must have 1 or 2 dimensions!"
 
         if self.model.model_output == "log_loss":
             if y is None:
@@ -551,7 +566,7 @@ class TreeExplainer(Explainer):
             )
             check_additivity = False
 
-        return y, tree_limit, check_additivity
+        return X, y, X_missing, flat_output, tree_limit, check_additivity  # type: ignore[return-value]
 
     def _short_circuit_tree_path_dependent_to_external_shap_calculation(
         self,
@@ -734,10 +749,10 @@ class TreeExplainer(Explainer):
                 return phi
 
         _categorical_or_custom_missing_value_unsupported(self.model, X)
-        flat_output = len(X.shape) == 1
         X = self.model.process_data(X)
-        X_missing = np.isnan(X, dtype=bool)
-        y, tree_limit, check_additivity = self._validate_inputs(X, y, tree_limit, check_additivity)
+        X, y, X_missing, flat_output, tree_limit, check_additivity = self._validate_inputs(
+            X, y, tree_limit, check_additivity
+        )
         transform = self.model.get_transform()
 
         # run the core algorithm using the C extension
@@ -918,10 +933,8 @@ class TreeExplainer(Explainer):
                 return phi[:, :-1, :-1]
 
         _categorical_or_custom_missing_value_unsupported(self.model, X)
-        flat_output = len(X.shape) == 1
         X = self.model.process_data(X)
-        X_missing = np.isnan(X, dtype=bool)
-        y, tree_limit, _ = self._validate_inputs(X, y, tree_limit, False)
+        X, y, X_missing, flat_output, tree_limit, _ = self._validate_inputs(X, y, tree_limit, False)
         # run the core algorithm using the C extension
         assert_import("cext")
         phi = np.zeros((X.shape[0], X.shape[1] + 1, X.shape[1] + 1, self.model.num_outputs))
@@ -1798,13 +1811,13 @@ class TreeEnsemble:
         Parameters
         ----------
         X : numpy.ndarray, pandas.Series, pandas.DataFrame or scipy.sparse matrix
-            The dataset to process. A one-dimensional input is taken as a single row.
+            The dataset to process.
 
         Returns
         -------
         numpy.ndarray
-            A two-dimensional array with the input dtype of the model, in which a missing value is NaN.
-            It is the array that was passed when no conversion is needed, so it must not be modified.
+            An array with the input dtype of the model, in which a missing value is NaN. It is
+            the array that was passed when no conversion is needed, so it must not be modified.
 
         """
         # convert dataframes (use to_numpy to handle pandas nullable dtypes like Int64/Float64)
@@ -1821,12 +1834,8 @@ class TreeEnsemble:
             else:
                 X = X.toarray()
 
-        if len(X.shape) == 1:
-            X = X.reshape(1, X.shape[0])
         if X.dtype != self.input_dtype:
             X = X.astype(self.input_dtype)
-        assert isinstance(X, np.ndarray), "Unknown instance type: " + str(type(X))
-        assert len(X.shape) == 2, "Passed input data matrix X must have 1 or 2 dimensions!"
         return X
 
     def predict(
@@ -1862,11 +1871,16 @@ class TreeEnsemble:
         if tree_limit is None:
             tree_limit = -1 if self.tree_limit is None else self.tree_limit
 
-        flat_output = len(X.shape) == 1
         X = self.process_data(X)
+        flat_output = False
+        if len(X.shape) == 1:
+            flat_output = True
+            X = X.reshape(1, X.shape[0])
         X_missing = np.isnan(X, dtype=bool)
         if y is not None:
             y = np.asarray(y)
+        assert isinstance(X, np.ndarray), "Unknown instance type: " + str(type(X))
+        assert len(X.shape) == 2, "Passed input data matrix X must have 1 or 2 dimensions!"
 
         if tree_limit < 0 or tree_limit > self.values.shape[0]:
             tree_limit = self.values.shape[0]
